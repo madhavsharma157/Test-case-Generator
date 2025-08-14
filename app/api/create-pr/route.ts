@@ -1,0 +1,273 @@
+import { type NextRequest, NextResponse } from "next/server"
+
+interface CreatePRRequest {
+  githubToken: string
+  repoFullName: string
+  testFiles: Array<{
+    fileName: string
+    content: string
+    originalFilePath: string
+  }>
+  prTitle: string
+  prDescription: string
+  branchName: string
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const { githubToken, repoFullName, testFiles, prTitle, prDescription, branchName }: CreatePRRequest =
+      await request.json()
+
+    if (!githubToken || !repoFullName || !testFiles || testFiles.length === 0) {
+      return NextResponse.json({ error: "Missing required parameters" }, { status: 400 })
+    }
+
+    const [owner, repo] = repoFullName.split("/")
+
+    // Get the default branch and its latest commit SHA
+    const repoResponse = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
+      headers: {
+        Authorization: `token ${githubToken}`,
+        Accept: "application/vnd.github.v3+json",
+      },
+    })
+
+    if (!repoResponse.ok) {
+      throw new Error("Failed to fetch repository information")
+    }
+
+    const repoData = await repoResponse.json()
+    const defaultBranch = repoData.default_branch
+
+    // Get the latest commit SHA from the default branch
+    const branchResponse = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/git/refs/heads/${defaultBranch}`,
+      {
+        headers: {
+          Authorization: `token ${githubToken}`,
+          Accept: "application/vnd.github.v3+json",
+        },
+      },
+    )
+
+    if (!branchResponse.ok) {
+      throw new Error("Failed to fetch branch information")
+    }
+
+    const branchData = await branchResponse.json()
+    const baseSha = branchData.object.sha
+
+    // Create a new branch
+    const createBranchResponse = await fetch(`https://api.github.com/repos/${owner}/${repo}/git/refs`, {
+      method: "POST",
+      headers: {
+        Authorization: `token ${githubToken}`,
+        Accept: "application/vnd.github.v3+json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        ref: `refs/heads/${branchName}`,
+        sha: baseSha,
+      }),
+    })
+
+    if (!createBranchResponse.ok) {
+      const errorData = await createBranchResponse.json()
+      if (errorData.message?.includes("already exists")) {
+        return NextResponse.json(
+          { error: "Branch already exists. Please choose a different branch name." },
+          { status: 400 },
+        )
+      }
+      throw new Error("Failed to create branch")
+    }
+
+    // Create blobs for each test file
+    const blobs = await Promise.all(
+      testFiles.map(async (file) => {
+        const blobResponse = await fetch(`https://api.github.com/repos/${owner}/${repo}/git/blobs`, {
+          method: "POST",
+          headers: {
+            Authorization: `token ${githubToken}`,
+            Accept: "application/vnd.github.v3+json",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            content: file.content,
+            encoding: "utf-8",
+          }),
+        })
+
+        if (!blobResponse.ok) {
+          throw new Error(`Failed to create blob for ${file.fileName}`)
+        }
+
+        const blobData = await blobResponse.json()
+        return {
+          fileName: file.fileName,
+          sha: blobData.sha,
+          originalFilePath: file.originalFilePath,
+        }
+      }),
+    )
+
+    // Get the base tree
+    const baseTreeResponse = await fetch(`https://api.github.com/repos/${owner}/${repo}/git/trees/${baseSha}`, {
+      headers: {
+        Authorization: `token ${githubToken}`,
+        Accept: "application/vnd.github.v3+json",
+      },
+    })
+
+    if (!baseTreeResponse.ok) {
+      throw new Error("Failed to fetch base tree")
+    }
+
+    const baseTreeData = await baseTreeResponse.json()
+
+    // Create tree with test files
+    const treeItems = blobs.map((blob) => {
+      // Determine the path for the test file
+      const originalDir = blob.originalFilePath.split("/").slice(0, -1).join("/")
+      const testPath = originalDir ? `${originalDir}/__tests__/${blob.fileName}` : `__tests__/${blob.fileName}`
+
+      return {
+        path: testPath,
+        mode: "100644",
+        type: "blob",
+        sha: blob.sha,
+      }
+    })
+
+    const createTreeResponse = await fetch(`https://api.github.com/repos/${owner}/${repo}/git/trees`, {
+      method: "POST",
+      headers: {
+        Authorization: `token ${githubToken}`,
+        Accept: "application/vnd.github.v3+json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        base_tree: baseTreeData.sha,
+        tree: treeItems,
+      }),
+    })
+
+    if (!createTreeResponse.ok) {
+      throw new Error("Failed to create tree")
+    }
+
+    const treeData = await createTreeResponse.json()
+
+    // Create commit
+    const commitMessage = `Add AI-generated test cases
+
+${prDescription}
+
+Generated test files:
+${testFiles.map((f) => `- ${f.fileName}`).join("\n")}
+
+Generated by Test Case Generator`
+
+    const createCommitResponse = await fetch(`https://api.github.com/repos/${owner}/${repo}/git/commits`, {
+      method: "POST",
+      headers: {
+        Authorization: `token ${githubToken}`,
+        Accept: "application/vnd.github.v3+json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        message: commitMessage,
+        tree: treeData.sha,
+        parents: [baseSha],
+      }),
+    })
+
+    if (!createCommitResponse.ok) {
+      throw new Error("Failed to create commit")
+    }
+
+    const commitData = await createCommitResponse.json()
+
+    // Update branch reference
+    const updateRefResponse = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/git/refs/heads/${branchName}`,
+      {
+        method: "PATCH",
+        headers: {
+          Authorization: `token ${githubToken}`,
+          Accept: "application/vnd.github.v3+json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sha: commitData.sha,
+        }),
+      },
+    )
+
+    if (!updateRefResponse.ok) {
+      throw new Error("Failed to update branch reference")
+    }
+
+    // Create pull request
+    const createPRResponse = await fetch(`https://api.github.com/repos/${owner}/${repo}/pulls`, {
+      method: "POST",
+      headers: {
+        Authorization: `token ${githubToken}`,
+        Accept: "application/vnd.github.v3+json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        title: prTitle,
+        head: branchName,
+        base: defaultBranch,
+        body: `${prDescription}
+
+## Generated Test Files
+${testFiles
+  .map(
+    (f) => `
+### ${f.fileName}
+- **Original file**: ${f.originalFilePath}
+- **Test framework**: Auto-detected
+- **Generated by**: AI Test Case Generator
+`,
+  )
+  .join("\n")}
+
+## How to use these tests
+1. Install the required testing dependencies for your project
+2. Run the tests using your project's test runner
+3. Review and modify the tests as needed for your specific use case
+
+---
+*This PR was automatically generated by the AI Test Case Generator*`,
+        draft: false,
+      }),
+    })
+
+    if (!createPRResponse.ok) {
+      const errorData = await createPRResponse.json()
+      throw new Error(`Failed to create pull request: ${errorData.message || "Unknown error"}`)
+    }
+
+    const prData = await createPRResponse.json()
+
+    return NextResponse.json({
+      success: true,
+      pullRequest: {
+        number: prData.number,
+        url: prData.html_url,
+        title: prData.title,
+        branch: branchName,
+      },
+      filesCreated: testFiles.length,
+      commitSha: commitData.sha,
+    })
+  } catch (error) {
+    console.error("Error creating PR:", error)
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Failed to create pull request" },
+      { status: 500 },
+    )
+  }
+}
